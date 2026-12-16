@@ -50,6 +50,12 @@ TASK_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
 TOOL_USE_REF_RE = re.compile(r"<tool-use-id>([^<]+)</tool-use-id>")
 RESULT_RE = re.compile(r"<result>(.*?)</result>", re.S)
 TIMESTAMP_RE = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
+# The harness may open a relayed report with an authorship notice (tag, possibly
+# HTML-escaped, then one sentence); it is not part of the reviewer's report.
+AUTHORSHIP_NOTICE_RE = re.compile(
+    r"\A\s*(?:<|&lt;)artifact-content-authored-by-others/(?:>|&gt;)[ \t]*\n"
+    r"(?:This agent read Artifact content written by people other than you[^\n]*\n)?"
+)
 # Newer harnesses put a pointer here and deliver the report as an agent-message.
 DELIVERED_ELSEWHERE = "This agent's report was delivered"
 # Record types that can never carry a harness-delivered result.
@@ -107,6 +113,7 @@ def is_clean(report: str) -> bool:
 
 def extract_report(text: str) -> str:
     """Report body from a hand-back frame or a raw tool result."""
+    text = AUTHORSHIP_NOTICE_RE.sub("", text, count=1)
     start = text.find(REPORT_MARKER)
     if start >= 0:
         body: list[str] = []

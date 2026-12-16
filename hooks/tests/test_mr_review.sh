@@ -116,6 +116,12 @@ run_case "corrupt result of a counting reviewer -> deny" DENY "holds a result of
 run_case "corrupt reviewer call older than HEAD -> allow" ALLOW "" "$REPO" "$T_OLD_BAD_CALL" "$MR"
 run_case "deny for another reason names the skipped lines" DENY "skipped corrupt transcript lines" "$REPO" "$T_SPLICE_MISSING" "$MR"
 
+# A subagent's transcript relays the report behind a harness authorship notice.
+T_NOTICE=$(tr_make notice "$(spec "$(rev '["a.py"]' $AFTER notice-clean)" "$(rev '["b.py"]' $AFTER notice-clean)")")
+T_NOTICE_V=$(tr_make noticev "$(spec "$(rev '["a.py"]' $AFTER notice-clean)" "$(rev '["b.py"]' $AFTER notice-violations)")")
+run_case "clean report behind an authorship notice -> allow" ALLOW "" "$REPO" "$T_NOTICE" "$MR"
+run_case "violations behind an authorship notice -> deny" DENY "reported violations" "$REPO" "$T_NOTICE_V" "$MR"
+
 # A commit made after the clean review must invalidate it, even on a later retry.
 echo three >> "$REPO/a.py"; git_in "$REPO" commit -qam "fix: later"
 run_case "new commit after clean review -> deny"    DENY "a.py"      "$REPO" "$T_CLEAN"       "$MR"
