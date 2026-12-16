@@ -7,7 +7,11 @@ only the content is synthetic.
 
 Usage: make_transcript.py OUT.jsonl < spec.json
 spec: [{"files": [...], "at": ISO, "result": clean|violations|pending|
-        sync-clean|sync-violations|legacy-clean|legacy-violations, "subagent": optional subagent_type}, ...]
+        sync-clean|sync-violations|legacy-clean|legacy-violations, "subagent": optional subagent_type,
+        "corrupt": optional call|result}, ...]
+  "corrupt": "call" writes that reviewer's call record corrupt, "result" its final report record.
+  An entry {"raw": "splice"|"control", "at": ISO} instead writes one corrupt line that is no
+  review: two non-reviewer records spliced by an interleaved write, or a raw control character.
 """
 
 import json
@@ -30,6 +34,25 @@ VIOLATION = (
 )
 
 
+SPLICE_HEAD = '{"parentUuid":"spliced","type":"user"'  # the next record, starting mid-line
+
+
+def corrupt(line: str) -> str:
+    """The line as an interleaved write leaves it: cut short, the next record glued on."""
+    return line[: len(line) * 3 // 4] + SPLICE_HEAD
+
+
+def raw_line(kind: str, at: str) -> str:
+    record = {"type": "user", "timestamp": at, "message": {"role": "user", "content": [
+        {"tool_use_id": "toolu_other", "type": "tool_result",
+         "content": [{"type": "text", "text": "storage/default/https+++web.example ls output"}]}]}}
+    if kind == "splice":
+        return corrupt(json.dumps(record)) + json.dumps(record)[1:]
+    if kind == "control":  # json.loads refuses a raw control character inside a string
+        return json.dumps(record).replace("ls output", "ls\x01output")
+    raise ValueError(f"unknown raw kind {kind}")
+
+
 def indent(report: str) -> str:
     return "\n".join("  " + ln for ln in report.split("\n"))
 
@@ -43,7 +66,17 @@ def main() -> None:
         {"type": "api-request-blob", "sessionId": "s",
          "request": {"note": "mentions playbook-reviewer but is not a call"}},
     ]
+    lines: list[str] = []  # records already written as lines, corrupt ones included
+
+    def flush() -> None:
+        lines.extend(json.dumps(r) for r in records)
+        records.clear()
+
     for i, ev in enumerate(spec):
+        if "raw" in ev:
+            flush()
+            lines.append(raw_line(ev["raw"], ev["at"]))
+            continue
         tool_id, agent_id = f"toolu_fixture{i:04d}", f"agentfixture{i:04d}"
         prompt = (
             "Review a single file for playbook violations.\n\n"
@@ -60,6 +93,10 @@ def main() -> None:
                           "prompt": prompt},
                 "caller": {"type": "direct"}}]},
         })
+        if ev.get("corrupt") == "call":
+            call = records.pop()
+            flush()
+            lines.append(corrupt(json.dumps(call)))
         report = CLEAN if ev["result"].endswith("clean") else VIOLATION.format(file=ev["files"][0])
         if ev["result"].startswith("sync"):
             text = FRAME + indent(report) + f"\nagentId: {agent_id} (use SendMessage)\n<usage>tool_uses: 3</usage>"
@@ -86,9 +123,14 @@ def main() -> None:
                                    f"<tool-use-id>{tool_id}</tool-use-id>\n<status>completed</status>\n</task-notification>"})
         records.append({"type": "queue-operation", "operation": "remove", "timestamp": ev["at"],
                         "content": f'<agent-message from="{agent_id}">\n{FRAME}{indent(report)}\n</agent-message>'})
+        if ev.get("corrupt") == "result":
+            hand_back = records.pop()
+            flush()
+            lines.append(corrupt(json.dumps(hand_back)))
+    flush()
     with open(out, "w", encoding="utf-8") as fh:
-        for r in records:
-            fh.write(json.dumps(r) + "\n")
+        for line in lines:
+            fh.write(line + "\n")
 
 
 if __name__ == "__main__":

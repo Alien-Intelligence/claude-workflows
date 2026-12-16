@@ -99,6 +99,23 @@ run_case "no transcript_path -> deny"               DENY "transcript_path" "$REP
 run_case "command without glab mr create -> pass"   ALLOW ""         "$REPO" "$T_NONE"        "git status"
 run_case "repo without playbook/ -> pass"           ALLOW ""         "$BARE" "$T_NONE"        "$MR"
 
+# Corrupt transcript lines (an interleaved write splices two records; a raw control
+# character): one such line used to deny every later MR of the session (2026-12-16).
+raw() { jq -nc --arg k "$1" --arg at "$2" '{raw:$k, at:$at}'; }
+crev() { jq -nc --argjson f "$1" --arg at "$2" --arg c "$3" '{files:$f, at:$at, result:"clean", corrupt:$c}'; }
+T_SPLICE=$(tr_make splice "$(spec "$(raw splice $AFTER)" "$(rev '["a.py"]' $AFTER clean)" "$(rev '["b.py"]' $AFTER clean)")")
+T_CONTROL=$(tr_make control "$(spec "$(rev '["a.py"]' $AFTER clean)" "$(raw control $AFTER)" "$(rev '["b.py"]' $AFTER clean)")")
+T_BAD_CALL=$(tr_make badcall "$(spec "$(rev '["a.py"]' $AFTER clean)" "$(rev '["b.py"]' $AFTER clean)" "$(crev '["b.py"]' $AFTER call)")")
+T_BAD_RESULT=$(tr_make badresult "$(spec "$(crev '["a.py"]' $AFTER result)" "$(rev '["a.py"]' $AFTER clean)" "$(rev '["b.py"]' $AFTER clean)")")
+T_OLD_BAD_CALL=$(tr_make oldbadcall "$(spec "$(crev '["b.py"]' $BEFORE call)" "$(rev '["a.py"]' $AFTER clean)" "$(rev '["b.py"]' $AFTER clean)")")
+T_SPLICE_MISSING=$(tr_make splicemissing "$(spec "$(raw splice $AFTER)" "$(rev '["a.py"]' $AFTER clean)")")
+run_case "spliced non-review line, clean reviews -> allow" ALLOW "" "$REPO" "$T_SPLICE" "$MR"
+run_case "control-character non-review line, clean reviews -> allow" ALLOW "" "$REPO" "$T_CONTROL" "$MR"
+run_case "corrupt reviewer call naming this diff -> deny" DENY "playbook-reviewer call naming a file of this diff" "$REPO" "$T_BAD_CALL" "$MR"
+run_case "corrupt result of a counting reviewer -> deny" DENY "holds a result of" "$REPO" "$T_BAD_RESULT" "$MR"
+run_case "corrupt reviewer call older than HEAD -> allow" ALLOW "" "$REPO" "$T_OLD_BAD_CALL" "$MR"
+run_case "deny for another reason names the skipped lines" DENY "skipped corrupt transcript lines" "$REPO" "$T_SPLICE_MISSING" "$MR"
+
 # A commit made after the clean review must invalidate it, even on a later retry.
 echo three >> "$REPO/a.py"; git_in "$REPO" commit -qam "fix: later"
 run_case "new commit after clean review -> deny"    DENY "a.py"      "$REPO" "$T_CLEAN"       "$MR"
