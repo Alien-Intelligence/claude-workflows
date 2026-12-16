@@ -9,8 +9,11 @@ Usage: make_transcript.py OUT.jsonl < spec.json
 spec: [{"files": [...], "at": ISO, "result": clean|violations|pending|
         sync-clean|sync-violations|legacy-clean|legacy-violations|notice-clean|notice-violations,
         "subagent": optional subagent_type,
-        "corrupt": optional call|result}, ...]
-  "corrupt": "call" writes that reviewer's call record corrupt, "result" its final report record.
+        "corrupt": optional call|call-early|result, "description": optional, "ack_without_id": optional}, ...]
+  "corrupt": "call" writes that reviewer's call record corrupt, "call-early" cuts it before
+  the prompt names a file, "result" corrupts its final report record. "ack_without_id"
+  launches it with an ack that carries no agentId line (its id then comes from the
+  notification only).
   An entry {"raw": "splice"|"control", "at": ISO} instead writes one corrupt line that is no
   review: two non-reviewer records spliced by an interleaved write, or a raw control character.
 """
@@ -98,15 +101,18 @@ def main() -> None:
             "type": "assistant", "timestamp": ev["at"], "isSidechain": False,
             "message": {"role": "assistant", "content": [{
                 "type": "tool_use", "id": tool_id, "name": "Agent",
-                "input": {"description": f"Playbook review {ev['files'][0]}",
+                "input": {"description": ev.get("description", f"Playbook review {ev['files'][0]}"),
                           "subagent_type": ev.get("subagent", "playbook-reviewer"),
                           "prompt": prompt},
                 "caller": {"type": "direct"}}]},
         })
-        if ev.get("corrupt") == "call":
-            call = records.pop()
+        if ev.get("corrupt") in ("call", "call-early"):
+            call = json.dumps(records.pop())
             flush()
-            lines.append(corrupt(json.dumps(call)))
+            if ev["corrupt"] == "call-early":
+                lines.append(call[: call.index("File under review")] + SPLICE_HEAD)
+            else:
+                lines.append(corrupt(call))
         report = CLEAN if ev["result"].endswith("clean") else VIOLATION.format(file=ev["files"][0])
         if ev["result"].startswith("sync"):
             text = FRAME + indent(report) + f"\nagentId: {agent_id} (use SendMessage)\n<usage>tool_uses: 3</usage>"
@@ -114,8 +120,9 @@ def main() -> None:
                 "role": "user", "content": [{"tool_use_id": tool_id, "type": "tool_result",
                                              "content": [{"type": "text", "text": text}]}]}})
             continue
+        id_line = f"Agent ID {agent_id}" if ev.get("ack_without_id") else f"agentId: {agent_id}"
         ack = ("Async agent launched successfully. (This tool result is internal "
-               f"metadata)\nagentId: {agent_id} (internal ID)\nThe agent is working in the background.")
+               f"metadata)\n{id_line} (internal ID)\nThe agent is working in the background.")
         records.append({"type": "user", "timestamp": ev["at"], "message": {
             "role": "user", "content": [{"tool_use_id": tool_id, "type": "tool_result",
                                          "content": [{"type": "text", "text": ack}]}]}})

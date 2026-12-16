@@ -111,10 +111,24 @@ T_OLD_BAD_CALL=$(tr_make oldbadcall "$(spec "$(crev '["b.py"]' $BEFORE call)" "$
 T_SPLICE_MISSING=$(tr_make splicemissing "$(spec "$(raw splice $AFTER)" "$(rev '["a.py"]' $AFTER clean)")")
 run_case "spliced non-review line, clean reviews -> allow" ALLOW "" "$REPO" "$T_SPLICE" "$MR"
 run_case "control-character non-review line, clean reviews -> allow" ALLOW "" "$REPO" "$T_CONTROL" "$MR"
-run_case "corrupt reviewer call naming this diff -> deny" DENY "playbook-reviewer call naming a file of this diff" "$REPO" "$T_BAD_CALL" "$MR"
+run_case "corrupt reviewer call naming this diff -> deny" DENY "holds an agent call" "$REPO" "$T_BAD_CALL" "$MR"
 run_case "corrupt result of a counting reviewer -> deny" DENY "holds a result of" "$REPO" "$T_BAD_RESULT" "$MR"
 run_case "corrupt reviewer call older than HEAD -> allow" ALLOW "" "$REPO" "$T_OLD_BAD_CALL" "$MR"
 run_case "deny for another reason names the skipped lines" DENY "skipped corrupt transcript lines" "$REPO" "$T_SPLICE_MISSING" "$MR"
+# A call cut before its prompt names a file, then a second clean reviewer of that file.
+T_CUT_CALL=$(tr_make cutcall "$(spec "$(rev '["a.py"]' $AFTER clean)" \
+    "$(jq -nc --arg at $AFTER '{files:["b.py"], at:$at, result:"violations", corrupt:"call-early", description:"Review module"}')" \
+    "$(rev '["b.py"]' $AFTER clean)")")
+# A violating hand-back cut short, its agent id known only from the notification.
+T_CUT_HANDBACK=$(tr_make cuthandback "$(spec "$(rev '["a.py"]' $AFTER clean)" \
+    "$(jq -nc --arg at $AFTER '{files:["b.py"], at:$at, result:"violations", corrupt:"result", ack_without_id:true}')" \
+    "$(rev '["b.py"]' $AFTER clean)")")
+run_case "call cut before it names a file, later clean reviewer -> deny" DENY "holds an agent call" "$REPO" "$T_CUT_CALL" "$MR"
+run_case "violating hand-back cut, id from notification only -> deny" DENY "holds a result of" "$REPO" "$T_CUT_HANDBACK" "$MR"
+# On ALLOW the skipped lines still reach the model, as context.
+if hook_in "$REPO" "$T_SPLICE" "$MR" | "$HOOK" 2>&1 | grep -q "skipped corrupt transcript lines"; then
+    PASS=$((PASS+1)); echo "ok   allow names the skipped corrupt lines"
+else FAIL=$((FAIL+1)); echo "FAIL allow does not name the skipped corrupt lines"; fi
 
 # A subagent's transcript relays the report behind a harness authorship notice.
 T_NOTICE=$(tr_make notice "$(spec "$(rev '["a.py"]' $AFTER notice-clean)" "$(rev '["b.py"]' $AFTER notice-clean)")")

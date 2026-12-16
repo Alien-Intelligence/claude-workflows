@@ -147,6 +147,9 @@ VERIFIER="$(dirname "${BASH_SOURCE[0]}")/mr_review_verify.py"
 if VERDICT=$(printf '%s' "$GOVERNED" | python3 "$VERIFIER" \
         --transcript "$TRANSCRIPT" --repo "$GIT_ROOT" --head "$HEAD_SHA" --head-time "$HEAD_TIME" \
         --agent-id "$AGENT_ID" 2>&1); then
+    # Verified. The verifier may still name corrupt transcript lines it skipped.
+    [[ -n "$VERDICT" ]] && jq -n --arg note "$VERDICT" \
+        '{hookSpecificOutput: {hookEventName: "PreToolUse", additionalContext: $note}}'
     exit 0
 fi
 deny "${VERDICT:-Playbook review could not be verified (verifier produced no output).}"
