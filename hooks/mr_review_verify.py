@@ -49,6 +49,7 @@ NOTIFICATION_RE = re.compile(r"<task-notification>(.*?)</task-notification>", re
 TASK_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
 TOOL_USE_REF_RE = re.compile(r"<tool-use-id>([^<]+)</tool-use-id>")
 RESULT_RE = re.compile(r"<result>(.*?)</result>", re.S)
+AGENT_ID_SAFE_RE = re.compile(r"[A-Za-z0-9_-]+")
 TIMESTAMP_RE = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
 # The harness may open a relayed report with an authorship notice (tag, possibly
 # HTML-escaped, then one sentence); it is not part of the reviewer's report.
@@ -68,6 +69,7 @@ class VerificationError(Exception):
 
 @dataclass
 class CorruptLine:
+    source: str  # transcript file name
     number: int
     text: str
     error: str
@@ -214,7 +216,7 @@ def scan_transcript(path: Path) -> Scan:
             try:
                 record = parse_record(line)
             except ValueError as exc:
-                corrupt.append(CorruptLine(number, line, str(exc)))
+                corrupt.append(CorruptLine(path.name, number, line, str(exc)))
                 continue
             rtype = record.get("type")
             if rtype in IGNORED_RECORD_TYPES and not (rtype == "assistant" and wants_use):
@@ -284,6 +286,25 @@ def scan_transcript(path: Path) -> Scan:
     return Scan(list(reviewers.values()), corrupt)
 
 
+def scan_session(transcript: Path, agent_id: str) -> Scan:
+    """The session transcript, plus the calling subagent's own when the hook fires in one.
+
+    A hook inside a subagent gets the parent session's transcript_path, but the
+    reviewers that subagent ran are recorded only in its own transcript,
+    <session>/subagents/agent-<agent_id>.jsonl (the layout Claude Code writes).
+    """
+    paths = [transcript]
+    if agent_id:
+        if not AGENT_ID_SAFE_RE.fullmatch(agent_id):
+            raise VerificationError(f"agent_id {agent_id!r} is not a plain identifier")
+        paths.append(transcript.with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl")
+    scans = [scan_transcript(p) for p in paths]
+    return Scan(
+        [r for scan in scans for r in scan.reviewers],
+        [c for scan in scans for c in scan.corrupt],
+    )
+
+
 def covers(prompt: str, rel_path: str, repo_root: str) -> bool:
     """True when the prompt names the file: repo-relative, or under the repo root.
 
@@ -312,29 +333,29 @@ def corrupt_line_matters(line: CorruptLine, reviewers: list[Reviewer], files: li
     return "holds a playbook-reviewer call naming a file of this diff"
 
 
-def verify(args: argparse.Namespace, files: list[str]) -> tuple[list[str], list[int]]:
+def verify(args: argparse.Namespace, files: list[str]) -> tuple[list[str], list[str]]:
     """Return the problems (empty means the review is verified) and the corrupt lines skipped."""
     # Only reviewers started after HEAD and naming at least one file of this diff count.
     # A session that works on several repos runs reviewers for each of them, and a
     # finding in another repo's files says nothing about this MR: it blocked a clean
     # MR here (2026-11-04) because the scan counted every reviewer in the session.
-    scan = scan_transcript(Path(args.transcript))
+    scan = scan_session(Path(args.transcript), args.agent_id)
     reviewers = [
         r
         for r in scan.reviewers
         if r.started >= args.head_time and any(covers(r.prompt, f, args.repo) for f in files)
     ]
     problems: list[str] = []
-    skipped: list[int] = []
+    skipped: list[str] = []
     for line in scan.corrupt:
         why = corrupt_line_matters(line, reviewers, files, args)
         if why:
             problems.append(
-                f"transcript line {line.number} is corrupt ({line.error}) and {why}; "
+                f"transcript {line.source} line {line.number} is corrupt ({line.error}) and {why}; "
                 "what it reported is unknown, so it counts as violations"
             )
         else:
-            skipped.append(line.number)
+            skipped.append(f"{line.source}:{line.number}")
 
     violators = [r for r in reviewers if r.errored or (r.report is not None and not is_clean(r.report))]
     for r in violators:
@@ -364,6 +385,7 @@ def main() -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--head", required=True, help="HEAD sha")
     parser.add_argument("--head-time", required=True, type=float, help="HEAD commit time (epoch seconds)")
+    parser.add_argument("--agent-id", default="", help="hook input agent_id, set when the hook fires in a subagent")
     args = parser.parse_args()
     files = [ln for ln in sys.stdin.read().split("\n") if ln]
 
@@ -378,7 +400,7 @@ def main() -> int:
     if skipped:
         problems.append(
             "skipped corrupt transcript lines that hold no review of this diff: "
-            + ", ".join(str(n) for n in skipped)
+            + ", ".join(skipped)
         )
     detail = "\n".join(f"  * {p}" for p in problems)
     print(

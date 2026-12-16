@@ -36,9 +36,9 @@ make_repo() {  # $1 dir, $2 with-playbook(1/0)
 REPO="$WORK/repo"; make_repo "$REPO" 1
 BARE="$WORK/noplaybook"; make_repo "$BARE" 0
 
-hook_in() {  # $1 cwd, $2 transcript path, $3 command
-    jq -n --arg cwd "$1" --arg t "$2" --arg c "$3" \
-        '{cwd:$cwd, transcript_path:$t, tool_input:{command:$c}}'
+hook_in() {  # $1 cwd, $2 transcript path, $3 command; AGENT_ID set = the hook fires in that subagent
+    jq -n --arg cwd "$1" --arg t "$2" --arg c "$3" --arg a "${AGENT_ID:-}" \
+        '{cwd:$cwd, transcript_path:$t, tool_input:{command:$c}} + (if $a == "" then {} else {agent_id:$a} end)'
 }
 
 verdict() { grep -q '"permissionDecision": "deny"' <<<"$1" && echo DENY || echo ALLOW; }
@@ -121,6 +121,17 @@ T_NOTICE=$(tr_make notice "$(spec "$(rev '["a.py"]' $AFTER notice-clean)" "$(rev
 T_NOTICE_V=$(tr_make noticev "$(spec "$(rev '["a.py"]' $AFTER notice-clean)" "$(rev '["b.py"]' $AFTER notice-violations)")")
 run_case "clean report behind an authorship notice -> allow" ALLOW "" "$REPO" "$T_NOTICE" "$MR"
 run_case "violations behind an authorship notice -> deny" DENY "reported violations" "$REPO" "$T_NOTICE_V" "$MR"
+
+# Inside a subagent the hook gets the parent's transcript_path; the subagent's
+# reviewers are in <session>/subagents/agent-<agent_id>.jsonl.
+T_PARENT=$(tr_make parent '[]')
+mkdir -p "$WORK/parent/subagents"
+echo "$(spec "$(rev '["a.py"]' $AFTER notice-clean)" "$(rev '["b.py"]' $AFTER notice-clean)")" \
+    | python3 "$MK" "$WORK/parent/subagents/agent-a0sub1.jsonl"
+AGENT_ID=a0sub1 run_case "subagent's own clean reviews -> allow" ALLOW "" "$REPO" "$T_PARENT" "$MR"
+AGENT_ID=a0nofile run_case "subagent transcript missing -> deny" DENY "cannot read" "$REPO" "$T_PARENT" "$MR"
+AGENT_ID=../parent run_case "agent_id with a path in it -> deny" DENY "not a plain identifier" "$REPO" "$T_PARENT" "$MR"
+run_case "parent transcript alone, reviews only in a subagent -> deny" DENY "a.py" "$REPO" "$T_PARENT" "$MR"
 
 # A commit made after the clean review must invalidate it, even on a later retry.
 echo three >> "$REPO/a.py"; git_in "$REPO" commit -qam "fix: later"
