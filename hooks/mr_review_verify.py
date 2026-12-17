@@ -8,6 +8,13 @@ Called by mr-review.sh once it has decided a review is required. Exit status:
   1  not verified; stdout holds the message for the model
 Any other status (crash) is treated as "not verified" by the caller.
 
+A corrupt transcript line (two records spliced by an interleaved write, or a raw
+control character; both seen in real sessions) is skipped and named, not fatal: one
+bad line elsewhere would otherwise deny every later MR of the session. It still
+denies when it could hold a review that counts: any agent call (a cut call record
+may have lost its file names or even its subagent_type) unless a later record proves
+it was written before HEAD, or a result of a reviewer that counts.
+
 Transcript facts this relies on (checked against real Claude Code JSONL):
   * a reviewer call is an assistant `tool_use` named Agent/Task whose
     `input.subagent_type` is `playbook-reviewer` or `<plugin>:playbook-reviewer`;
@@ -43,6 +50,16 @@ NOTIFICATION_RE = re.compile(r"<task-notification>(.*?)</task-notification>", re
 TASK_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
 TOOL_USE_REF_RE = re.compile(r"<tool-use-id>([^<]+)</tool-use-id>")
 RESULT_RE = re.compile(r"<result>(.*?)</result>", re.S)
+AGENT_ID_SAFE_RE = re.compile(r"[A-Za-z0-9_-]+")
+# An agent call, even in a record cut before its subagent_type.
+AGENT_CALL_RE = re.compile(r'"name"\s*:\s*"(?:Agent|Task)"')
+SKIPPED_SHOWN = 10
+# The harness may open a relayed report with an authorship notice (tag, possibly
+# HTML-escaped, then one sentence); it is not part of the reviewer's report.
+AUTHORSHIP_NOTICE_RE = re.compile(
+    r"\A\s*(?:<|&lt;)artifact-content-authored-by-others/(?:>|&gt;)[ \t]*\n"
+    r"(?:This agent read Artifact content written by people other than you[^\n]*\n)?"
+)
 # Newer harnesses put a pointer here and deliver the report as an agent-message.
 DELIVERED_ELSEWHERE = "This agent's report was delivered"
 # Record types that can never carry a harness-delivered result.
@@ -51,6 +68,23 @@ IGNORED_RECORD_TYPES = {"assistant", "api-request-blob"}
 
 class VerificationError(Exception):
     """The transcript cannot support a verdict; the gate must deny."""
+
+
+@dataclass
+class CorruptLine:
+    source: str  # transcript file name
+    number: int
+    text: str
+    error: str
+    # Timestamp of the first valid record after this line. The transcript is
+    # append-only, so a later record stamped before HEAD proves this line is older.
+    next_stamp: float | None = None
+
+
+@dataclass
+class Scan:
+    reviewers: list[Reviewer]
+    corrupt: list[CorruptLine]
 
 
 @dataclass
@@ -87,6 +121,7 @@ def is_clean(report: str) -> bool:
 
 def extract_report(text: str) -> str:
     """Report body from a hand-back frame or a raw tool result."""
+    text = AUTHORSHIP_NOTICE_RE.sub("", text, count=1)
     start = text.find(REPORT_MARKER)
     if start >= 0:
         body: list[str] = []
@@ -146,20 +181,30 @@ def iter_strings(node: object) -> Iterator[str]:
             yield from iter_strings(value)
 
 
-def load_record(line: str) -> dict:
-    try:
-        record = json.loads(line)
-    except json.JSONDecodeError as exc:
-        raise VerificationError(f"unparseable transcript line: {exc}") from exc
+def parse_record(line: str) -> dict:
+    """The record on this line; json.JSONDecodeError or ValueError when the line is corrupt."""
+    record = json.loads(line)
     if not isinstance(record, dict):
-        raise VerificationError("transcript line is not a JSON object")
+        raise ValueError("not a JSON object")
     return record
 
 
-def scan_transcript(path: Path) -> list[Reviewer]:
+def later_stamp(line: str) -> float | None:
+    """Timestamp of the record on this line, None when it is corrupt or has none."""
+    if '"timestamp"' not in line:
+        return None
+    try:
+        return to_epoch(parse_record(line).get("timestamp"))
+    except ValueError:
+        return None
+
+
+def scan_transcript(path: Path) -> Scan:
     reviewers: dict[str, Reviewer] = {}
     agent_to_tool: dict[str, str] = {}
     reports: dict[str, str] = {}  # agent id -> last hand-back report
+    corrupt: list[CorruptLine] = []
+    awaiting_stamp: list[CorruptLine] = []
     first_line_checked = False
 
     try:
@@ -168,21 +213,36 @@ def scan_transcript(path: Path) -> list[Reviewer]:
         raise VerificationError(f"cannot read transcript {path}: {exc}") from exc
 
     with handle:
-        for line in handle:
+        for number, line in enumerate(handle, start=1):
             if not line.strip():
                 continue
             if not first_line_checked:
-                load_record(line)  # a transcript whose first line is not JSON is not a transcript
+                try:
+                    parse_record(line)
+                except ValueError as exc:  # JSONDecodeError is a ValueError
+                    raise VerificationError(f"not a transcript, line {number} is not a JSON record: {exc}") from exc
                 first_line_checked = True
             if line.startswith('{"type":"api-request-blob"'):
                 continue  # multi-MB request dumps duplicate the real records
 
-            wants_use = REVIEWER_NAME in line
+            if awaiting_stamp:
+                stamp = later_stamp(line)
+                if stamp is not None:
+                    for c in awaiting_stamp:
+                        c.next_stamp = stamp
+                    awaiting_stamp.clear()
+
+            wants_use = REVIEWER_NAME in line or bool(AGENT_CALL_RE.search(line))
             wants_result = "tool_use_id" in line or "agent-message from=" in line or "<task-id>" in line
             if not (wants_use or wants_result):
                 continue
 
-            record = load_record(line)
+            try:
+                record = parse_record(line)
+            except ValueError as exc:
+                corrupt.append(CorruptLine(path.name, number, line, str(exc)))
+                awaiting_stamp.append(corrupt[-1])
+                continue
             rtype = record.get("type")
             if rtype in IGNORED_RECORD_TYPES and not (rtype == "assistant" and wants_use):
                 continue
@@ -222,6 +282,7 @@ def scan_transcript(path: Path) -> list[Reviewer]:
                     match = AGENT_ID_RE.search(text)
                     if match:
                         agent_to_tool[match.group(1)] = reviewer.tool_use_id
+                        reviewer.agent_id = match.group(1)
                     continue
                 reviewer.report = extract_report(text)
                 reviewer.errored = bool(block.get("is_error"))
@@ -233,6 +294,7 @@ def scan_transcript(path: Path) -> list[Reviewer]:
                     if not (task and ref and ref.group(1) in reviewers):
                         continue
                     agent_to_tool.setdefault(task.group(1), ref.group(1))
+                    reviewers[ref.group(1)].agent_id = reviewers[ref.group(1)].agent_id or task.group(1)
                     result = RESULT_RE.search(notification)
                     if result and not result.group(1).lstrip().startswith(DELIVERED_ELSEWHERE):
                         reviewers[ref.group(1)].report = extract_report(result.group(1))
@@ -247,7 +309,26 @@ def scan_transcript(path: Path) -> list[Reviewer]:
         if tool_id in reviewers:
             reviewers[tool_id].report = report
             reviewers[tool_id].agent_id = agent_id
-    return list(reviewers.values())
+    return Scan(list(reviewers.values()), corrupt)
+
+
+def scan_session(transcript: Path, agent_id: str) -> Scan:
+    """The session transcript, plus the calling subagent's own when the hook fires in one.
+
+    A hook inside a subagent gets the parent session's transcript_path, but the
+    reviewers that subagent ran are recorded only in its own transcript,
+    <session>/subagents/agent-<agent_id>.jsonl (the layout Claude Code writes).
+    """
+    paths = [transcript]
+    if agent_id:
+        if not AGENT_ID_SAFE_RE.fullmatch(agent_id):
+            raise VerificationError(f"agent_id {agent_id!r} is not a plain identifier")
+        paths.append(transcript.with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl")
+    scans = [scan_transcript(p) for p in paths]
+    return Scan(
+        [r for scan in scans for r in scan.reviewers],
+        [c for scan in scans for c in scan.corrupt],
+    )
 
 
 def covers(prompt: str, rel_path: str, repo_root: str) -> bool:
@@ -264,18 +345,43 @@ def covers(prompt: str, rel_path: str, repo_root: str) -> bool:
     return bool(relative.search(prompt) or absolute.search(prompt))
 
 
-def verify(args: argparse.Namespace, files: list[str]) -> list[str]:
-    """Return the list of problems; empty means the review is verified."""
+def corrupt_line_matters(line: CorruptLine, reviewers: list[Reviewer], head_time: float) -> str:
+    """Why this corrupt line could hold a review that counts, or "" when it cannot."""
+    for r in reviewers:
+        ids = [r.tool_use_id] + ([r.agent_id] if r.agent_id else [])
+        if any(i in line.text for i in ids):
+            return f"holds a result of {r.label}"
+    if REVIEWER_NAME not in line.text and not AGENT_CALL_RE.search(line.text):
+        return ""
+    if line.next_stamp is not None and line.next_stamp < head_time:
+        return ""  # written before HEAD: a call from then could not count anyway
+    # A cut call record may have lost the file names, so whatever it names, it may be one of ours.
+    return "holds an agent call, possibly a playbook-reviewer of this diff, not provably older than HEAD"
+
+
+def verify(args: argparse.Namespace, files: list[str]) -> tuple[list[str], list[str]]:
+    """Return the problems (empty means the review is verified) and the corrupt lines skipped."""
     # Only reviewers started after HEAD and naming at least one file of this diff count.
     # A session that works on several repos runs reviewers for each of them, and a
     # finding in another repo's files says nothing about this MR: it blocked a clean
     # MR here (2026-11-04) because the scan counted every reviewer in the session.
+    scan = scan_session(Path(args.transcript), args.agent_id)
     reviewers = [
         r
-        for r in scan_transcript(Path(args.transcript))
+        for r in scan.reviewers
         if r.started >= args.head_time and any(covers(r.prompt, f, args.repo) for f in files)
     ]
     problems: list[str] = []
+    skipped: list[str] = []
+    for line in scan.corrupt:
+        why = corrupt_line_matters(line, reviewers, args.head_time)
+        if why:
+            problems.append(
+                f"transcript {line.source} line {line.number} is corrupt ({line.error}) and {why}; "
+                "what it reported is unknown, so it counts as violations"
+            )
+        else:
+            skipped.append(f"{line.source}:{line.number}")
 
     violators = [r for r in reviewers if r.errored or (r.report is not None and not is_clean(r.report))]
     for r in violators:
@@ -296,7 +402,7 @@ def verify(args: argparse.Namespace, files: list[str]) -> list[str]:
         unreviewed.append(f"{rel}  ({state})")
     if unreviewed:
         problems.append("files without a clean review:\n" + "\n".join(f"    - {u}" for u in unreviewed))
-    return problems
+    return problems, skipped
 
 
 def main() -> int:
@@ -305,22 +411,35 @@ def main() -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--head", required=True, help="HEAD sha")
     parser.add_argument("--head-time", required=True, type=float, help="HEAD commit time (epoch seconds)")
+    parser.add_argument("--agent-id", default="", help="hook input agent_id, set when the hook fires in a subagent")
     args = parser.parse_args()
     files = [ln for ln in sys.stdin.read().split("\n") if ln]
 
     try:
-        problems = verify(args, files)
+        problems, skipped = verify(args, files)
     except VerificationError as exc:
         print(f"Playbook review could not be verified: {exc}.\n" + FIX_HINT.format(head=args.head[:10]))
         return 1
+    note = skipped_note(skipped)
     if not problems:
+        if note:
+            print(note)  # mr-review.sh passes it on as context; the MR is allowed
         return 0
-
+    if note:
+        problems.append(note)
     detail = "\n".join(f"  * {p}" for p in problems)
     print(
         f"Playbook review NOT verified for HEAD {args.head[:10]}.\n{detail}\n" + FIX_HINT.format(head=args.head[:10])
     )
     return 1
+
+
+def skipped_note(skipped: list[str]) -> str:
+    if not skipped:
+        return ""
+    shown = ", ".join(skipped[:SKIPPED_SHOWN])
+    more = f" and {len(skipped) - SKIPPED_SHOWN} more" if len(skipped) > SKIPPED_SHOWN else ""
+    return f"skipped corrupt transcript lines that hold no review that counts: {shown}{more}"
 
 
 FIX_HINT = (

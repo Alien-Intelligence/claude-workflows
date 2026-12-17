@@ -36,9 +36,9 @@ make_repo() {  # $1 dir, $2 with-playbook(1/0)
 REPO="$WORK/repo"; make_repo "$REPO" 1
 BARE="$WORK/noplaybook"; make_repo "$BARE" 0
 
-hook_in() {  # $1 cwd, $2 transcript path, $3 command
-    jq -n --arg cwd "$1" --arg t "$2" --arg c "$3" \
-        '{cwd:$cwd, transcript_path:$t, tool_input:{command:$c}}'
+hook_in() {  # $1 cwd, $2 transcript path, $3 command; AGENT_ID set = the hook fires in that subagent
+    jq -n --arg cwd "$1" --arg t "$2" --arg c "$3" --arg a "${AGENT_ID:-}" \
+        '{cwd:$cwd, transcript_path:$t, tool_input:{command:$c}} + (if $a == "" then {} else {agent_id:$a} end)'
 }
 
 verdict() { grep -q '"permissionDecision": "deny"' <<<"$1" && echo DENY || echo ALLOW; }
@@ -98,6 +98,54 @@ run_case "unparseable transcript -> deny"           DENY "could not be verified"
 run_case "no transcript_path -> deny"               DENY "transcript_path" "$REPO" "" "$MR"
 run_case "command without glab mr create -> pass"   ALLOW ""         "$REPO" "$T_NONE"        "git status"
 run_case "repo without playbook/ -> pass"           ALLOW ""         "$BARE" "$T_NONE"        "$MR"
+
+# Corrupt transcript lines (an interleaved write splices two records; a raw control
+# character): one such line used to deny every later MR of the session (2026-12-16).
+raw() { jq -nc --arg k "$1" --arg at "$2" '{raw:$k, at:$at}'; }
+crev() { jq -nc --argjson f "$1" --arg at "$2" --arg c "$3" '{files:$f, at:$at, result:"clean", corrupt:$c}'; }
+T_SPLICE=$(tr_make splice "$(spec "$(raw splice $AFTER)" "$(rev '["a.py"]' $AFTER clean)" "$(rev '["b.py"]' $AFTER clean)")")
+T_CONTROL=$(tr_make control "$(spec "$(rev '["a.py"]' $AFTER clean)" "$(raw control $AFTER)" "$(rev '["b.py"]' $AFTER clean)")")
+T_BAD_CALL=$(tr_make badcall "$(spec "$(rev '["a.py"]' $AFTER clean)" "$(rev '["b.py"]' $AFTER clean)" "$(crev '["b.py"]' $AFTER call)")")
+T_BAD_RESULT=$(tr_make badresult "$(spec "$(crev '["a.py"]' $AFTER result)" "$(rev '["a.py"]' $AFTER clean)" "$(rev '["b.py"]' $AFTER clean)")")
+T_OLD_BAD_CALL=$(tr_make oldbadcall "$(spec "$(crev '["b.py"]' $BEFORE call)" "$(rev '["a.py"]' $AFTER clean)" "$(rev '["b.py"]' $AFTER clean)")")
+T_SPLICE_MISSING=$(tr_make splicemissing "$(spec "$(raw splice $AFTER)" "$(rev '["a.py"]' $AFTER clean)")")
+run_case "spliced non-review line, clean reviews -> allow" ALLOW "" "$REPO" "$T_SPLICE" "$MR"
+run_case "control-character non-review line, clean reviews -> allow" ALLOW "" "$REPO" "$T_CONTROL" "$MR"
+run_case "corrupt reviewer call naming this diff -> deny" DENY "holds an agent call" "$REPO" "$T_BAD_CALL" "$MR"
+run_case "corrupt result of a counting reviewer -> deny" DENY "holds a result of" "$REPO" "$T_BAD_RESULT" "$MR"
+run_case "corrupt reviewer call older than HEAD -> allow" ALLOW "" "$REPO" "$T_OLD_BAD_CALL" "$MR"
+run_case "deny for another reason names the skipped lines" DENY "skipped corrupt transcript lines" "$REPO" "$T_SPLICE_MISSING" "$MR"
+# A call cut before its prompt names a file, then a second clean reviewer of that file.
+T_CUT_CALL=$(tr_make cutcall "$(spec "$(rev '["a.py"]' $AFTER clean)" \
+    "$(jq -nc --arg at $AFTER '{files:["b.py"], at:$at, result:"violations", corrupt:"call-early", description:"Review module"}')" \
+    "$(rev '["b.py"]' $AFTER clean)")")
+# A violating hand-back cut short, its agent id known only from the notification.
+T_CUT_HANDBACK=$(tr_make cuthandback "$(spec "$(rev '["a.py"]' $AFTER clean)" \
+    "$(jq -nc --arg at $AFTER '{files:["b.py"], at:$at, result:"violations", corrupt:"result", ack_without_id:true}')" \
+    "$(rev '["b.py"]' $AFTER clean)")")
+run_case "call cut before it names a file, later clean reviewer -> deny" DENY "holds an agent call" "$REPO" "$T_CUT_CALL" "$MR"
+run_case "violating hand-back cut, id from notification only -> deny" DENY "holds a result of" "$REPO" "$T_CUT_HANDBACK" "$MR"
+# On ALLOW the skipped lines still reach the model, as context.
+if hook_in "$REPO" "$T_SPLICE" "$MR" | "$HOOK" 2>&1 | grep -q "skipped corrupt transcript lines"; then
+    PASS=$((PASS+1)); echo "ok   allow names the skipped corrupt lines"
+else FAIL=$((FAIL+1)); echo "FAIL allow does not name the skipped corrupt lines"; fi
+
+# A subagent's transcript relays the report behind a harness authorship notice.
+T_NOTICE=$(tr_make notice "$(spec "$(rev '["a.py"]' $AFTER notice-clean)" "$(rev '["b.py"]' $AFTER notice-clean)")")
+T_NOTICE_V=$(tr_make noticev "$(spec "$(rev '["a.py"]' $AFTER notice-clean)" "$(rev '["b.py"]' $AFTER notice-violations)")")
+run_case "clean report behind an authorship notice -> allow" ALLOW "" "$REPO" "$T_NOTICE" "$MR"
+run_case "violations behind an authorship notice -> deny" DENY "reported violations" "$REPO" "$T_NOTICE_V" "$MR"
+
+# Inside a subagent the hook gets the parent's transcript_path; the subagent's
+# reviewers are in <session>/subagents/agent-<agent_id>.jsonl.
+T_PARENT=$(tr_make parent '[]')
+mkdir -p "$WORK/parent/subagents"
+echo "$(spec "$(rev '["a.py"]' $AFTER notice-clean)" "$(rev '["b.py"]' $AFTER notice-clean)")" \
+    | python3 "$MK" "$WORK/parent/subagents/agent-a0sub1.jsonl"
+AGENT_ID=a0sub1 run_case "subagent's own clean reviews -> allow" ALLOW "" "$REPO" "$T_PARENT" "$MR"
+AGENT_ID=a0nofile run_case "subagent transcript missing -> deny" DENY "cannot read" "$REPO" "$T_PARENT" "$MR"
+AGENT_ID=../parent run_case "agent_id with a path in it -> deny" DENY "not a plain identifier" "$REPO" "$T_PARENT" "$MR"
+run_case "parent transcript alone, reviews only in a subagent -> deny" DENY "a.py" "$REPO" "$T_PARENT" "$MR"
 
 # A commit made after the clean review must invalidate it, even on a later retry.
 echo three >> "$REPO/a.py"; git_in "$REPO" commit -qam "fix: later"

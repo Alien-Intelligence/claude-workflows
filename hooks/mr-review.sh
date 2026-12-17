@@ -140,9 +140,16 @@ done <<< "$CHANGED_FILES"
 TRANSCRIPT=$(echo "$INPUT" | jq -r '.transcript_path // ""')
 [[ -z "$TRANSCRIPT" ]] && deny "Playbook review cannot be verified: the hook input carries no transcript_path. Never allowed by default."
 
+# Set when the hook fires inside a subagent, whose reviewers live in its own transcript.
+AGENT_ID=$(echo "$INPUT" | jq -r '.agent_id // ""')
+
 VERIFIER="$(dirname "${BASH_SOURCE[0]}")/mr_review_verify.py"
 if VERDICT=$(printf '%s' "$GOVERNED" | python3 "$VERIFIER" \
-        --transcript "$TRANSCRIPT" --repo "$GIT_ROOT" --head "$HEAD_SHA" --head-time "$HEAD_TIME" 2>&1); then
+        --transcript "$TRANSCRIPT" --repo "$GIT_ROOT" --head "$HEAD_SHA" --head-time "$HEAD_TIME" \
+        --agent-id "$AGENT_ID" 2>&1); then
+    # Verified. The verifier may still name corrupt transcript lines it skipped.
+    [[ -n "$VERDICT" ]] && jq -n --arg note "$VERDICT" \
+        '{hookSpecificOutput: {hookEventName: "PreToolUse", additionalContext: $note}}'
     exit 0
 fi
 deny "${VERDICT:-Playbook review could not be verified (verifier produced no output).}"
